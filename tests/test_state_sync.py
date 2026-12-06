@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from bleak.backends.device import BLEDevice
@@ -11,10 +12,12 @@ from bleak.exc import BleakError
 from daybetter_ble_client import DaybetterLedStrip, led_strip
 from daybetter_ble_client.const import P031, P065
 from daybetter_ble_client.util import modbus
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntries, ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from custom_components import daybetter_led
+from custom_components.daybetter_led import connection
 from custom_components.daybetter_led.connection import DaybetterConnection
 from custom_components.daybetter_led.coordinator import DaybetterLedStripCoordinator
 from custom_components.daybetter_led.light import (
@@ -64,6 +67,125 @@ class Radio:
 
     async def disconnect(self):
         self.is_connected = False
+
+
+@pytest.mark.parametrize(
+    ("advertise_after_disconnect", "unload"),
+    [
+        pytest.param(True, False, id="one-advertisement"),
+        pytest.param(False, False, id="disconnect-only"),
+        pytest.param(False, True, id="unload-during-backoff"),
+    ],
+)
+async def test_reconnect_after_timeout_without_another_advertisement(
+    tmp_path, monkeypatch, advertise_after_disconnect, unload
+):
+    hass = HomeAssistant(str(tmp_path))
+    hass.config_entries = ConfigEntries(hass, {})
+    address = "AA:BB:CC:DD:EE:FF"
+    entry = ConfigEntry(
+        data={"address": address},
+        discovery_keys=MappingProxyType({}),
+        domain="daybetter_led",
+        minor_version=1,
+        options={},
+        source="bluetooth",
+        state=ConfigEntryState.LOADED,
+        subentries_data=None,
+        title="Strip",
+        unique_id=address,
+        version=1,
+    )
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", AsyncMock())
+    monkeypatch.setattr(
+        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(daybetter_led, "async_get_loaded_integration", lambda *_: None)
+    monkeypatch.setattr(connection, "_RECONNECT_INITIAL_DELAY", 0.1)
+
+    advertisement = AdvertisementData(
+        P065.model, {}, {}, [P065.discovery_service], None, -60, ()
+    )
+    original_route = BLEDevice(address, P065.model, {"source": "original"})
+    new_route = BLEDevice(address, P065.model, {"source": "new"})
+    latest_info = SimpleNamespace(
+        device=original_route, advertisement=advertisement, rssi=-60
+    )
+    received_timeout = asyncio.Event()
+    routes = []
+    original_radio = Radio()
+
+    def last_service_info(_hass, requested_address, *, connectable):
+        assert requested_address == address
+        assert connectable
+        return latest_info
+
+    def register_callback(_hass, callback, *_args):
+        nonlocal advertise
+        advertise = callback
+        return lambda: None
+
+    async def establish(_client_class, route, *_args, **_kwargs):
+        routes.append(route)
+        if len(routes) == 1:
+            return original_radio
+        if route is original_route:
+            radio = Radio()
+
+            async def subscribe(*_args):
+                nonlocal latest_info
+                latest_info = SimpleNamespace(
+                    device=new_route, advertisement=advertisement, rssi=-59
+                )
+                received_timeout.set()
+                raise TimeoutError
+
+            radio.start_notify = subscribe
+            return radio
+        return Radio()
+
+    advertise = None
+    monkeypatch.setattr(
+        daybetter_led.bluetooth, "async_last_service_info", last_service_info
+    )
+    monkeypatch.setattr(
+        daybetter_led.bluetooth, "async_register_callback", register_callback
+    )
+    monkeypatch.setattr(led_strip, "establish_connection", establish)
+
+    assert await daybetter_led.async_setup_entry(hass, entry)
+    coordinator = entry.runtime_data.coordinator
+    light = DaybetterLedStripLight(coordinator, ENTITY_DESCRIPTIONS[0])
+    assert light.available
+    recovered = asyncio.Event()
+
+    def check_availability():
+        if light.available:
+            recovered.set()
+
+    unsubscribe = coordinator.async_add_listener(check_availability)
+    try:
+        original_radio.is_connected = False
+        entry.runtime_data.device._on_disconnected(original_radio)
+        assert not light.available
+        if advertise_after_disconnect:
+            advertise(
+                latest_info, daybetter_led.bluetooth.BluetoothChange.ADVERTISEMENT
+            )
+        await asyncio.wait_for(received_timeout.wait(), timeout=1)
+
+        if unload:
+            assert await daybetter_led.async_unload_entry(hass, entry)
+            await asyncio.sleep(0.12)
+            assert routes == [original_route, original_route]
+        else:
+            await asyncio.wait_for(recovered.wait(), timeout=1)
+            assert routes == [original_route, original_route, new_route]
+            assert light.available
+    finally:
+        unsubscribe()
+        await coordinator.async_shutdown()
+        await entry.runtime_data.connection.async_close()
 
 
 @pytest.fixture

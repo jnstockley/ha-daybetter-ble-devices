@@ -26,7 +26,6 @@ from homeassistant.loader import async_get_loaded_integration
 from .connection import DaybetterConnection
 from .const import DOMAIN
 from .coordinator import DaybetterLedStripCoordinator
-from .diagnostics import exception_summary
 from .models import DaybetterLedStripData
 
 if TYPE_CHECKING:
@@ -53,21 +52,15 @@ async def async_setup_entry(
     led_strip = DaybetterLedStrip(address)
     connection = DaybetterConnection(led_strip)
 
-    # It's fine if the device isn't available right now
-    ble_device = bluetooth.async_last_service_info(
-        hass, address.upper(), connectable=True
-    )
+    @callback
+    def _last_service_info() -> bluetooth.BluetoothServiceInfoBleak | None:
+        return bluetooth.async_last_service_info(
+            hass, address.upper(), connectable=True
+        )
 
-    async def _async_reconnect(
-        service_info: bluetooth.BluetoothServiceInfoBleak,
-    ) -> None:
-        try:
-            await connection.async_update(service_info)
-        except Exception as err:  # noqa: BLE001 - client propagates platform causes
-            _LOGGER.warning(
-                "Daybetter reconnect failed (%s); waiting for another advertisement",
-                exception_summary(err),
-            )
+    @callback
+    def _start_reconnect() -> None:
+        connection.async_start_reconnect(hass, entry, _last_service_info)
 
     @callback
     def _async_update_ble(
@@ -76,9 +69,7 @@ async def async_setup_entry(
     ) -> None:
         """Update from a ble callback."""
         coordinator.async_update_rssi(service_info.rssi)
-        entry.async_create_background_task(
-            hass, _async_reconnect(service_info), "Daybetter reconnect"
-        )
+        _start_reconnect()
 
     coordinator = DaybetterLedStripCoordinator(
         hass=hass, logger=_LOGGER, name=DOMAIN, config_entry=entry
@@ -93,23 +84,24 @@ async def async_setup_entry(
     @callback
     def _on_strip_state_change() -> None:
         coordinator.refresh_state()
+        _start_reconnect()
 
     # Listen for changes
     entry.async_on_unload(led_strip.on_change(_on_strip_state_change))
 
     # Seed availability before entities are created, even with no radio in range.
     coordinator.refresh_state()
-    entry.async_on_unload(
-        bluetooth.async_register_callback(
-            hass,
-            _async_update_ble,
-            BluetoothCallbackMatcher({ADDRESS: address}),
-            bluetooth.BluetoothScanningMode.PASSIVE,
-        )
-    )
     try:
-        if ble_device is not None:
-            await connection.async_update(ble_device)
+        if (service_info := _last_service_info()) is not None:
+            await connection.async_update(service_info)
+        entry.async_on_unload(
+            bluetooth.async_register_callback(
+                hass,
+                _async_update_ble,
+                BluetoothCallbackMatcher({ADDRESS: address.upper()}),
+                bluetooth.BluetoothScanningMode.PASSIVE,
+            )
+        )
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except BaseException as err:
         await coordinator.async_shutdown()
@@ -119,6 +111,8 @@ async def async_setup_entry(
                 "Daybetter connection initialization failed"
             ) from err
         raise
+
+    _start_reconnect()
 
     async def _async_stop(_event: Event) -> None:
         """Disconnect device after pending connection work stops."""
