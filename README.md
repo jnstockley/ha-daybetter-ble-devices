@@ -43,9 +43,12 @@ Use the HACS/Marketplace update UI to install subsequent releases and restart HA
 Color correction is enabled by default; change it in the entry's integration
 options. Brightness is mapped between HA's 0–255 and the strip's 0–100 range.
 Use the power control to switch off: strip brightness zero can still emit light.
-The integration retains an active connection and reconnects on later
-advertisements after a disconnect. Repeated advertisements do not tear down a
-working connection, and overlapping connection attempts are coalesced.
+The integration retains an active connection and tries to reconnect after a
+disconnect. If an attempt fails, it retries using Home Assistant's latest
+connectable Bluetooth information, with delays that increase from 5 seconds to
+at most 60 seconds. If Home Assistant loses sight of the strip, the integration
+waits for it to reappear. Repeated advertisements leave a working connection
+in place, and only one reconnect task runs per strip.
 
 The client requests a validated status snapshot when connecting, after the
 P065 handshake where applicable. Power, brightness, RGB color (in color mode), and
